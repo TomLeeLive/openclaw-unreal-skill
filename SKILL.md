@@ -1,6 +1,6 @@
 ---
 name: unreal-plugin
-version: 1.0.1
+version: 1.0.2
 description: Control Unreal Engine Editor via OpenClaw Unreal Plugin. Use for Unreal development tasks including level/actor management, transforms, PIE control, debugging, input simulation, and console commands. Can create/delete actors, save levels, run console commands, simulate input, and capture viewport screenshots and logs — destructive operations should be confirmed with the user. Use only on explicit Unreal Editor requests, in trusted local projects.
 homepage: https://github.com/TomLeeLive/openclaw-unreal-skill
 author: Tom Jaejoon Lee
