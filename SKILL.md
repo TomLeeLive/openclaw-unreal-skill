@@ -64,6 +64,13 @@ unreal_execute: level.save, dryRun: true
 project-changing tools are enabled, and `GET /unreal/status` reports the same as
 `destructiveOperations: "enabled" | "blocked"`.
 
+**Scope of the gate:** it lives in the gateway extension that ships with this
+skill (`extension/index.ts`), so it covers every call routed through the OpenClaw
+gateway — Telegram, Discord and the other channels. The Unreal Editor plugin's
+embedded HTTP server (port 27184, Mode B below) is a separate install from the
+plugin repository and is not gated by this package: keep that port on the local
+machine and review the plugin repository for its own controls.
+
 ## Connection Modes
 
 ### Mode A: OpenClaw Gateway (Remote)

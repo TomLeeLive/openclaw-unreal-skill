@@ -52,6 +52,13 @@ unreal_execute: level.save, dryRun: true
 출력하고, `GET /unreal/status`도 `destructiveOperations: "enabled" | "blocked"`로
 같은 값을 보고합니다.
 
+**게이트의 적용 범위:** 이 게이트는 스킬에 함께 들어 있는 게이트웨이 익스텐션
+(`extension/index.ts`)에 있습니다. 따라서 OpenClaw 게이트웨이를 거치는 모든 호출
+(텔레그램, 디스코드 등)에 적용됩니다. Unreal Editor 플러그인이 직접 여는 HTTP
+서버(포트 27184, 아래 Mode B)는 플러그인 저장소에서 따로 설치하는 것이라 이
+패키지의 게이트가 적용되지 않습니다. 해당 포트는 로컬에만 두고, 자체 제어 수단은
+플러그인 저장소를 확인하세요.
+
 영문 `SKILL.md`의 Safety and permissions 와 동일한 기준입니다. 두 문서가 어긋나면
 영문 `SKILL.md`가 우선합니다.
 
