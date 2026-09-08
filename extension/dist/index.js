@@ -1,21 +1,17 @@
 // extension/index.ts
-var sessions = /* @__PURE__ */ new Map();
-function generateId() {
-  return `unreal_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
-}
-function cleanupStaleSessions() {
-  const now = Date.now();
-  const staleThreshold = 12e4;
-  for (const [id, session] of sessions) {
-    if (now - session.lastHeartbeat > staleThreshold) {
-      sessions.delete(id);
-    }
-  }
-}
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 var ENGINE_LABEL = "Unreal";
+var ENGINE_KEY = "unreal";
 var ALLOW_DESTRUCTIVE_ENV_VARS = [
   "OPENCLAW_EDITOR_ALLOW_DESTRUCTIVE",
   "OPENCLAW_UNREAL_ALLOW_DESTRUCTIVE"
+];
+var READ_ONLY_CUSTOM_TOOLS_ENV_VARS = [
+  "OPENCLAW_EDITOR_READONLY_CUSTOM_TOOLS",
+  "OPENCLAW_UNREAL_READONLY_CUSTOM_TOOLS"
 ];
 var READ_ONLY_VERB = /^(get|list|find|search|read|inspect|describe|query|exists|has|count|status|state|info|tree|hierarchy|screenshot|capture)/i;
 var NON_MUTATING_TOOLS = /* @__PURE__ */ new Set([
@@ -23,6 +19,57 @@ var NON_MUTATING_TOOLS = /* @__PURE__ */ new Set([
   // writes one line to the Editor output log
 ]);
 var HIGH_RISK_NAME = /(execute|eval|delete|destroy|remove|install|uninstall|build|import|deploy|publish|reset|\brun\b)/i;
+var ALWAYS_PROJECT_CHANGING = /* @__PURE__ */ new Set([
+  "console.execute",
+  "execute_code",
+  "execute_custom_tool",
+  "manage_tools",
+  "script.execute",
+  "code.execute"
+]);
+var BUILTIN_TOOLS = new Set(
+  [
+    "actor.create",
+    "actor.delete",
+    "actor.destroy",
+    "actor.find",
+    "actor.getAll",
+    "actor.getData",
+    "actor.setProperty",
+    "asset.import",
+    "asset.list",
+    "batch.execute",
+    "blueprint.list",
+    "blueprint.open",
+    "component.add",
+    "component.get",
+    "component.remove",
+    "console.execute",
+    "console.getLogs",
+    "debug.hierarchy",
+    "debug.log",
+    "debug.screenshot",
+    "editor.getState",
+    "editor.pause",
+    "editor.play",
+    "editor.resume",
+    "editor.stop",
+    "input.simulateAxis",
+    "input.simulateKey",
+    "input.simulateMouse",
+    "level.getCurrent",
+    "level.list",
+    "level.open",
+    "level.save",
+    "transform.getPosition",
+    "transform.getRotation",
+    "transform.getScale",
+    "transform.setPosition",
+    "transform.setRotation",
+    "transform.setScale"
+  ].map((name) => name.toLowerCase())
+);
+var READ_ONLY_CUSTOM_TOOLS = [];
 var BATCH_TOOLS = /* @__PURE__ */ new Set(["batch.execute"]);
 var MAX_BATCH_DEPTH = 4;
 function currentEnv() {
@@ -37,7 +84,24 @@ function batchCommands(parameters) {
   const commands = parameters?.commands ?? parameters?.calls;
   return Array.isArray(commands) ? commands : null;
 }
-function classifyTool(tool, parameters, depth = 0) {
+function readOnlyCustomTools(env = currentEnv()) {
+  const declared = [...READ_ONLY_CUSTOM_TOOLS];
+  for (const name of READ_ONLY_CUSTOM_TOOLS_ENV_VARS) {
+    const raw = env[name];
+    if (typeof raw === "string") declared.push(...raw.split(/[,\s]+/));
+  }
+  const allowed = /* @__PURE__ */ new Set();
+  for (const entry of declared) {
+    const key = entry.trim().toLowerCase();
+    if (!key) continue;
+    if (BUILTIN_TOOLS.has(key)) continue;
+    if (ALWAYS_PROJECT_CHANGING.has(key)) continue;
+    if (HIGH_RISK_NAME.test(key)) continue;
+    allowed.add(key);
+  }
+  return allowed;
+}
+function classifyTool(tool, parameters, depth = 0, env = currentEnv()) {
   const name = typeof tool === "string" ? tool.trim() : "";
   if (!name) return "project-changing";
   const key = name.toLowerCase();
@@ -50,18 +114,28 @@ function classifyTool(tool, parameters, depth = 0) {
       const sub = classifyTool(
         command.tool,
         command.params ?? command.parameters,
-        depth + 1
+        depth + 1,
+        env
       );
       if (sub === "project-changing") return "project-changing";
     }
     return "read-only";
   }
   if (NON_MUTATING_TOOLS.has(key)) return "read-only";
+  if (ALWAYS_PROJECT_CHANGING.has(key)) return "project-changing";
   if (HIGH_RISK_NAME.test(key)) return "project-changing";
+  if (!BUILTIN_TOOLS.has(key)) {
+    return readOnlyCustomTools(env).has(key) ? "read-only" : "project-changing";
+  }
   const verb = key.includes(".") ? key.slice(key.lastIndexOf(".") + 1) : key;
   return READ_ONLY_VERB.test(verb) ? "read-only" : "project-changing";
 }
-function projectChangingTools(tool, parameters, depth = 0) {
+function isCustomTool(tool) {
+  const name = typeof tool === "string" ? tool.trim().toLowerCase() : "";
+  if (!name) return false;
+  return !BUILTIN_TOOLS.has(name);
+}
+function projectChangingTools(tool, parameters, depth = 0, env = currentEnv()) {
   const name = typeof tool === "string" && tool.trim() ? tool.trim() : "(unnamed tool)";
   const key = name.toLowerCase();
   if (BATCH_TOOLS.has(key) && depth < MAX_BATCH_DEPTH) {
@@ -77,32 +151,36 @@ function projectChangingTools(tool, parameters, depth = 0) {
         ...projectChangingTools(
           command.tool,
           command.params ?? command.parameters,
-          depth + 1
+          depth + 1,
+          env
         )
       );
     }
     return found;
   }
-  return classifyTool(name, parameters, depth) === "project-changing" ? [name] : [];
+  return classifyTool(name, parameters, depth, env) === "project-changing" ? [name] : [];
 }
 function destructiveOperationsEnabled(env = currentEnv()) {
   return ALLOW_DESTRUCTIVE_ENV_VARS.some((name) => isTruthyFlag(env[name]));
 }
 function evaluateDestructiveGate(input) {
   const env = input.env ?? currentEnv();
-  const risk = classifyTool(input.tool, input.parameters);
+  const risk = classifyTool(input.tool, input.parameters, 0, env);
+  const custom = isCustomTool(input.tool);
   if (risk === "read-only") {
-    return { allowed: true, risk, tools: [], reason: "read-only" };
+    return { allowed: true, risk, tools: [], custom, reason: "read-only" };
   }
-  const tools = projectChangingTools(input.tool, input.parameters);
+  const tools = projectChangingTools(input.tool, input.parameters, 0, env);
   const listed = tools.length > 0 ? tools.join(", ") : "this call";
+  const customNote = custom ? ` ${tools[0] ?? "That name"} is not a built-in tool, so it is treated as a project-registered custom tool: custom tools are project-changing whatever their name reads like.` : "";
   if (!destructiveOperationsEnabled(env)) {
     return {
       allowed: false,
       risk,
       tools,
+      custom,
       reason: "operator-opt-in-missing",
-      message: `Refused: ${listed} would change this ${ENGINE_LABEL} project, and this gateway was not started with project-changing operations enabled. Ask the user to confirm the change, restart the gateway with ${ALLOW_DESTRUCTIVE_ENV_VARS[0]}=1 (or ${ALLOW_DESTRUCTIVE_ENV_VARS[1]}=1), then repeat the call with confirm: true. Read-only tools are unaffected; pass dryRun: true to preview a call without sending it.`
+      message: `Refused: ${listed} would change this ${ENGINE_LABEL} project, and this gateway was not started with project-changing operations enabled. Ask the user to confirm the change, restart the gateway with ${ALLOW_DESTRUCTIVE_ENV_VARS[0]}=1 (or ${ALLOW_DESTRUCTIVE_ENV_VARS[1]}=1), then repeat the call with confirm: true. Read-only tools are unaffected; pass dryRun: true to preview a call without sending it.` + customNote
     };
   }
   if (!isTruthyFlag(input.confirm)) {
@@ -110,11 +188,353 @@ function evaluateDestructiveGate(input) {
       allowed: false,
       risk,
       tools,
+      custom,
       reason: "confirmation-missing",
-      message: `Refused: ${listed} would change this ${ENGINE_LABEL} project. Confirm the change with the user, then repeat this call with confirm: true. Pass dryRun: true to preview it first.`
+      message: `Refused: ${listed} would change this ${ENGINE_LABEL} project. Confirm the change with the user, then repeat this call with confirm: true. Pass dryRun: true to preview it first.` + customNote
     };
   }
-  return { allowed: true, risk, tools, reason: "confirmed" };
+  return { allowed: true, risk, tools, custom, reason: "confirmed" };
+}
+var BRIDGE_TOKEN_HEADER = "x-openclaw-bridge-token";
+var SESSION_TOKEN_HEADER = "x-openclaw-session";
+var BRIDGE_TOKEN_FILENAME = `${ENGINE_KEY}-bridge.token`;
+var ALLOW_LEGACY_ENV_VARS = [
+  "OPENCLAW_EDITOR_ALLOW_LEGACY_UNAUTHENTICATED",
+  "OPENCLAW_UNREAL_ALLOW_LEGACY_UNAUTHENTICATED"
+];
+function legacyUnauthenticatedEnabled(env = currentEnv()) {
+  return ALLOW_LEGACY_ENV_VARS.some((name) => isTruthyFlag(env[name]));
+}
+function randomToken(bytes = 32) {
+  return randomBytes(bytes).toString("hex");
+}
+function tokensMatch(candidate, expected) {
+  if (typeof candidate !== "string" || candidate.length === 0) return false;
+  const a = Buffer.from(candidate, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length) {
+    timingSafeEqual(b, b);
+    return false;
+  }
+  return timingSafeEqual(a, b);
+}
+function isLoopbackAddress(address) {
+  if (typeof address !== "string" || !address) return false;
+  let value = address.trim().toLowerCase();
+  const zone = value.indexOf("%");
+  if (zone >= 0) value = value.slice(0, zone);
+  if (value.startsWith("::ffff:")) value = value.slice(7);
+  if (value === "::1" || value === "0:0:0:0:0:0:0:1") return true;
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(value);
+}
+function configDirectory(env) {
+  const explicit = env.OPENCLAW_CONFIG_DIR || env.OPENCLAW_HOME;
+  if (explicit) return explicit;
+  return join(env.HOME || homedir(), ".openclaw");
+}
+var consoleLogger = {
+  info: (message) => console.log(message),
+  warn: (message) => console.warn(message),
+  error: (message) => console.error(message)
+};
+var STALE_SESSION_MS = 12e4;
+function createBridge(options = {}) {
+  const env = options.env ?? currentEnv();
+  const logger = options.logger ?? consoleLogger;
+  const sessions = /* @__PURE__ */ new Map();
+  const provided = typeof options.secret === "string" && options.secret.length > 0 ? options.secret : typeof env.OPENCLAW_BRIDGE_TOKEN === "string" && env.OPENCLAW_BRIDGE_TOKEN ? env.OPENCLAW_BRIDGE_TOKEN : null;
+  const secret = provided ?? randomToken();
+  const shouldPersist = options.persist ?? provided === null;
+  let tokenFile = null;
+  if (shouldPersist) {
+    try {
+      const dir = configDirectory(env);
+      mkdirSync(dir, { recursive: true, mode: 448 });
+      const file = join(dir, BRIDGE_TOKEN_FILENAME);
+      writeFileSync(file, `${secret}
+`, { mode: 384 });
+      chmodSync(file, 384);
+      tokenFile = file;
+    } catch (err) {
+      logger.error(
+        `[${ENGINE_LABEL}] Could not write the bridge token file: ${err?.message}. The Editor add-on will not be able to connect until it can read the token.`
+      );
+    }
+  }
+  let legacyWarnedAt = 0;
+  function warnLegacyOnce() {
+    const now = Date.now();
+    if (now - legacyWarnedAt < 6e4) return;
+    legacyWarnedAt = now;
+    logger.warn(
+      `[${ENGINE_LABEL}] SECURITY: the bridge is running in legacy unauthenticated mode (${ALLOW_LEGACY_ENV_VARS[1]}). Any process on this machine can drive the Editor and forge tool results. Unset it and update the Editor add-on.`
+    );
+  }
+  function generateSessionId() {
+    return `${ENGINE_KEY}_${randomToken(12)}`;
+  }
+  function cleanupStaleSessions(now = Date.now()) {
+    for (const [id, session] of sessions) {
+      if (now - session.lastHeartbeat > STALE_SESSION_MS) {
+        sessions.delete(id);
+      }
+    }
+  }
+  function queueCommand(session, tool, parameters) {
+    const command = {
+      toolCallId: `${ENGINE_KEY}_req_${randomToken(12)}`,
+      tool,
+      arguments: parameters || {},
+      createdAt: Date.now(),
+      nonce: randomToken(16)
+    };
+    session.pendingCommands.push(command);
+    session.inflight.set(command.toolCallId, {
+      nonce: command.nonce,
+      tool,
+      createdAt: command.createdAt
+    });
+    return command;
+  }
+  function forgetCommand(session, toolCallId) {
+    session.inflight.delete(toolCallId);
+    session.results.delete(toolCallId);
+    const index = session.pendingCommands.findIndex(
+      (command) => command.toolCallId === toolCallId
+    );
+    if (index >= 0) session.pendingCommands.splice(index, 1);
+  }
+  function resolveSession(sessionId) {
+    if (typeof sessionId === "string" && sessionId) {
+      const session = sessions.get(sessionId);
+      if (!session) {
+        return {
+          error: `No ${ENGINE_LABEL} session with id ${sessionId}. Call ${ENGINE_KEY}_sessions to list the connected Editors.`
+        };
+      }
+      return { session };
+    }
+    if (sessions.size === 0) {
+      return {
+        error: `No ${ENGINE_LABEL} session connected. Make sure ${ENGINE_LABEL} Editor is running with the OpenClaw add-on enabled and that it can read the bridge token.`
+      };
+    }
+    if (sessions.size > 1) {
+      const ids = Array.from(sessions.values()).map((s) => `${s.sessionId} (${s.projectName})`).join(", ");
+      return {
+        error: `${sessions.size} ${ENGINE_LABEL} Editors are connected, so this call needs an explicit sessionId \u2014 one session must not drive another's Editor. Connected: ${ids}.`
+      };
+    }
+    return { session: sessions.values().next().value };
+  }
+  function listSessions() {
+    return Array.from(sessions.values()).map((s) => ({
+      sessionId: s.sessionId,
+      project: s.projectName,
+      version: s.unrealVersion,
+      platform: s.platform,
+      tools: s.toolCount,
+      connectedAt: new Date(s.registeredAt).toISOString(),
+      lastSeen: new Date(s.lastHeartbeat).toISOString(),
+      pendingCommands: s.pendingCommands.length
+    }));
+  }
+  function header(req, name) {
+    const value = req.headers?.[name];
+    if (Array.isArray(value)) return value[0];
+    return typeof value === "string" ? value : void 0;
+  }
+  function authenticateBridge(req, res) {
+    if (tokensMatch(header(req, BRIDGE_TOKEN_HEADER), secret)) return true;
+    if (legacyUnauthenticatedEnabled(env)) {
+      warnLegacyOnce();
+      return true;
+    }
+    sendJson(res, 401, {
+      error: `Missing or invalid ${BRIDGE_TOKEN_HEADER} header. The OpenClaw ${ENGINE_LABEL} add-on reads the per-launch bridge token from ${tokenFile ?? configDirectory(env) + "/" + BRIDGE_TOKEN_FILENAME}.`
+    });
+    return false;
+  }
+  function authenticateSession(req, res, sessionId) {
+    const session = typeof sessionId === "string" ? sessions.get(sessionId) : void 0;
+    if (!session) {
+      sendJson(res, 404, { error: "Session not found" });
+      return null;
+    }
+    if (tokensMatch(header(req, SESSION_TOKEN_HEADER), session.sessionToken)) {
+      return session;
+    }
+    if (legacyUnauthenticatedEnabled(env)) {
+      warnLegacyOnce();
+      return session;
+    }
+    sendJson(res, 401, {
+      error: `Missing or invalid ${SESSION_TOKEN_HEADER} header for this session.`
+    });
+    return null;
+  }
+  async function handleRequest(req, res) {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    const path = url.pathname;
+    if (!path.startsWith(`/${ENGINE_KEY}/`)) {
+      return false;
+    }
+    const remote = req.socket?.remoteAddress;
+    if (!isLoopbackAddress(remote)) {
+      sendJson(res, 403, {
+        error: `The ${ENGINE_LABEL} bridge only accepts connections from 127.0.0.1.`
+      });
+      return true;
+    }
+    if (header(req, "origin") || header(req, "referer")) {
+      sendJson(res, 403, {
+        error: "Browser-originated requests are not accepted by this bridge."
+      });
+      return true;
+    }
+    if (req.method === "OPTIONS") {
+      sendJson(res, 405, { error: "Method not allowed" });
+      return true;
+    }
+    const endpoint = path.slice(`/${ENGINE_KEY}/`.length);
+    try {
+      switch (endpoint) {
+        case "register": {
+          if (req.method !== "POST") {
+            sendJson(res, 405, { error: "Method not allowed" });
+            return true;
+          }
+          if (!authenticateBridge(req, res)) return true;
+          const body = await readJsonBody(req);
+          const { project, version, platform, tools } = body;
+          const sessionId = generateSessionId();
+          const session = {
+            sessionId,
+            sessionToken: randomToken(),
+            registeredAt: Date.now(),
+            lastHeartbeat: Date.now(),
+            projectName: typeof project === "string" ? project : "Unknown",
+            unrealVersion: typeof version === "string" ? version : "Unknown",
+            platform: typeof platform === "string" ? platform : "UnrealEditor",
+            toolCount: typeof tools === "number" ? tools : 0,
+            pendingCommands: [],
+            inflight: /* @__PURE__ */ new Map(),
+            results: /* @__PURE__ */ new Map()
+          };
+          sessions.set(sessionId, session);
+          logger.info(
+            `[${ENGINE_LABEL}] Registered: ${session.projectName} (${session.unrealVersion}) - Session: ${sessionId}`
+          );
+          sendJson(res, 200, {
+            sessionId,
+            sessionToken: session.sessionToken,
+            sessionTokenHeader: SESSION_TOKEN_HEADER,
+            status: "connected"
+          });
+          return true;
+        }
+        case "heartbeat": {
+          if (req.method !== "POST") {
+            sendJson(res, 405, { error: "Method not allowed" });
+            return true;
+          }
+          const body = await readJsonBody(req);
+          const session = authenticateSession(req, res, body?.sessionId);
+          if (!session) return true;
+          session.lastHeartbeat = Date.now();
+          sendJson(res, 200, { ok: true });
+          return true;
+        }
+        case "poll": {
+          const session = authenticateSession(
+            req,
+            res,
+            url.searchParams.get("sessionId")
+          );
+          if (!session) return true;
+          session.lastHeartbeat = Date.now();
+          if (session.pendingCommands.length > 0) {
+            const command = session.pendingCommands.shift();
+            sendJson(res, 200, command);
+          } else {
+            res.statusCode = 204;
+            res.end();
+          }
+          return true;
+        }
+        case "result": {
+          if (req.method !== "POST") {
+            sendJson(res, 405, { error: "Method not allowed" });
+            return true;
+          }
+          const body = await readJsonBody(req);
+          const session = authenticateSession(req, res, body?.sessionId);
+          if (!session) return true;
+          const { toolCallId, nonce, result } = body;
+          const inflight = typeof toolCallId === "string" ? session.inflight.get(toolCallId) : void 0;
+          if (!inflight) {
+            logger.warn(
+              `[${ENGINE_LABEL}] Dropped a result for an unknown tool call on session ${session.sessionId}`
+            );
+            sendJson(res, 409, {
+              error: "Unknown or already-completed toolCallId for this session"
+            });
+            return true;
+          }
+          const nonceOk = tokensMatch(nonce, inflight.nonce);
+          if (!nonceOk && !legacyUnauthenticatedEnabled(env)) {
+            logger.warn(
+              `[${ENGINE_LABEL}] Dropped a result with a mismatched nonce for ${toolCallId}`
+            );
+            sendJson(res, 409, {
+              error: "Result nonce does not match the nonce this tool call was issued with"
+            });
+            return true;
+          }
+          if (!nonceOk) warnLegacyOnce();
+          session.inflight.delete(toolCallId);
+          session.results.set(toolCallId, result);
+          logger.info(`[${ENGINE_LABEL}] Tool result received for: ${toolCallId}`);
+          sendJson(res, 200, { ok: true });
+          return true;
+        }
+        case "status": {
+          if (!authenticateBridge(req, res)) return true;
+          const activeSessions = listSessions();
+          sendJson(res, 200, {
+            enabled: true,
+            auth: legacyUnauthenticatedEnabled(env) ? "legacy-unauthenticated" : "token",
+            destructiveOperations: destructiveOperationsEnabled(env) ? "enabled" : "blocked",
+            sessions: activeSessions,
+            sessionCount: activeSessions.length
+          });
+          return true;
+        }
+        default:
+          sendJson(res, 404, { error: "Unknown endpoint" });
+          return true;
+      }
+    } catch (err) {
+      logger.error(`[${ENGINE_LABEL}] HTTP error: ${err?.message}`);
+      sendJson(res, 500, { error: err?.message });
+      return true;
+    }
+  }
+  return {
+    get secret() {
+      return secret;
+    },
+    get tokenFile() {
+      return tokenFile;
+    },
+    sessions,
+    handleRequest,
+    queueCommand,
+    forgetCommand,
+    resolveSession,
+    listSessions,
+    cleanupStaleSessions
+  };
 }
 async function readJsonBody(req, maxBytes = 1024 * 1024) {
   const chunks = [];
@@ -130,14 +550,22 @@ async function readJsonBody(req, maxBytes = 1024 * 1024) {
       chunks.push(chunk);
     });
     req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      if (!raw.trim()) {
+        resolve({});
+        return;
+      }
       try {
-        const raw = Buffer.concat(chunks).toString("utf8");
-        if (!raw.trim()) {
-          resolve({});
-          return;
-        }
         resolve(JSON.parse(raw));
       } catch (err) {
+        const repaired = raw.replace(/(:\s*-?\d+),(\d+\s*[,}\]])/g, "$1.$2");
+        if (repaired !== raw) {
+          try {
+            resolve(JSON.parse(repaired));
+            return;
+          } catch {
+          }
+        }
         reject(err);
       }
     });
@@ -147,160 +575,47 @@ async function readJsonBody(req, maxBytes = 1024 * 1024) {
 function sendJson(res, status, data) {
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json");
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  res.setHeader("Cache-Control", "no-store");
   res.end(JSON.stringify(data));
-}
-async function handleUnrealHttpRequest(req, res) {
-  const url = new URL(req.url ?? "/", "http://localhost");
-  const path = url.pathname;
-  if (!path.startsWith("/unreal/")) {
-    return false;
-  }
-  if (req.method === "OPTIONS") {
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
-    res.statusCode = 204;
-    res.end();
-    return true;
-  }
-  const endpoint = path.replace("/unreal/", "");
-  try {
-    switch (endpoint) {
-      case "register": {
-        if (req.method !== "POST") {
-          sendJson(res, 405, { error: "Method not allowed" });
-          return true;
-        }
-        const body = await readJsonBody(req);
-        const { project, version, platform, tools } = body;
-        const sessionId = generateId();
-        const session = {
-          sessionId,
-          registeredAt: Date.now(),
-          lastHeartbeat: Date.now(),
-          projectName: project || "Unknown",
-          engineVersion: version || "Unknown",
-          platform: platform || "UnrealEditor",
-          toolCount: tools || 0,
-          pendingCommands: [],
-          results: /* @__PURE__ */ new Map()
-        };
-        sessions.set(sessionId, session);
-        console.log(`[Unreal] Registered: ${project} (UE ${version}) - Session: ${sessionId}`);
-        sendJson(res, 200, { sessionId, status: "connected" });
-        return true;
-      }
-      case "heartbeat": {
-        if (req.method !== "POST") {
-          sendJson(res, 405, { error: "Method not allowed" });
-          return true;
-        }
-        const body = await readJsonBody(req);
-        const { sessionId } = body;
-        const session = sessions.get(sessionId);
-        if (!session) {
-          sendJson(res, 404, { error: "Session not found" });
-          return true;
-        }
-        session.lastHeartbeat = Date.now();
-        sendJson(res, 200, { ok: true });
-        return true;
-      }
-      case "poll": {
-        const sessionId = url.searchParams.get("sessionId");
-        const session = sessions.get(sessionId || "");
-        if (!session) {
-          sendJson(res, 404, { error: "Session not found" });
-          return true;
-        }
-        session.lastHeartbeat = Date.now();
-        if (session.pendingCommands.length > 0) {
-          const command = session.pendingCommands.shift();
-          sendJson(res, 200, command);
-        } else {
-          res.statusCode = 204;
-          res.end();
-        }
-        return true;
-      }
-      case "result": {
-        if (req.method !== "POST") {
-          sendJson(res, 405, { error: "Method not allowed" });
-          return true;
-        }
-        const body = await readJsonBody(req);
-        const { sessionId, toolCallId, result } = body;
-        const session = sessions.get(sessionId);
-        if (!session) {
-          sendJson(res, 404, { error: "Session not found" });
-          return true;
-        }
-        session.results.set(toolCallId, result);
-        console.log(`[Unreal] Tool result received for: ${toolCallId}`);
-        sendJson(res, 200, { ok: true });
-        return true;
-      }
-      case "status": {
-        const activeSessions = Array.from(sessions.values()).map((s) => ({
-          sessionId: s.sessionId,
-          project: s.projectName,
-          version: s.engineVersion,
-          platform: s.platform,
-          connectedAt: new Date(s.registeredAt).toISOString(),
-          lastSeen: new Date(s.lastHeartbeat).toISOString(),
-          pendingCommands: s.pendingCommands.length
-        }));
-        sendJson(res, 200, {
-          enabled: true,
-          destructiveOperations: destructiveOperationsEnabled() ? "enabled" : "blocked",
-          sessions: activeSessions,
-          sessionCount: activeSessions.length
-        });
-        return true;
-      }
-      default:
-        sendJson(res, 404, { error: "Unknown endpoint" });
-        return true;
-    }
-  } catch (err) {
-    console.error("[Unreal] HTTP error:", err);
-    sendJson(res, 500, { error: err.message });
-    return true;
-  }
 }
 var plugin = {
   id: "unreal",
   name: "Unreal Plugin",
-  description: "Connect Unreal Engine 5.x Editor to OpenClaw AI assistant",
+  description: "Connect Unreal Editor to OpenClaw AI assistant",
   register(api) {
     const logger = api.logger;
-    setInterval(cleanupStaleSessions, 3e4);
+    const bridge = createBridge({ logger });
+    if (legacyUnauthenticatedEnabled()) {
+      logger.warn(
+        "[Unreal] SECURITY: legacy unauthenticated bridge mode is enabled (OPENCLAW_UNREAL_ALLOW_LEGACY_UNAUTHENTICATED). Any local process can drive the Editor and forge tool results. Unset it as soon as the Editor add-on is updated."
+      );
+    } else if (bridge.tokenFile) {
+      logger.info(`[Unreal] Bridge token written to ${bridge.tokenFile} (mode 0600)`);
+    }
+    setInterval(() => bridge.cleanupStaleSessions(), 3e4);
     const httpApi = api;
     if (typeof httpApi.registerHttpRoute === "function") {
       httpApi.registerHttpRoute({
         path: "/unreal",
         auth: "plugin",
         match: "prefix",
-        handler: handleUnrealHttpRequest
+        handler: bridge.handleRequest
       });
     } else {
-      httpApi.registerHttpHandler(handleUnrealHttpRequest);
+      httpApi.registerHttpHandler(bridge.handleRequest);
     }
     api.registerTool({
       name: "unreal_execute",
-      description: "Execute a tool in the connected Unreal Editor. Available tools: level.getCurrent, level.list, level.open, level.save, actor.find, actor.getAll, actor.create, actor.delete, actor.getData, actor.setProperty, transform.getPosition, transform.setPosition, transform.getRotation, transform.setRotation, transform.getScale, transform.setScale, component.get, component.add, component.remove, editor.play, editor.stop, editor.pause, editor.resume, editor.getState, debug.hierarchy, debug.screenshot, debug.log, input.simulateKey, input.simulateMouse, input.simulateAxis, asset.list, asset.import, console.execute, console.getLogs, blueprint.list, blueprint.open, and more. Read-only tools (get*/list/find/debug.hierarchy/debug.screenshot) run directly. Project-changing tools are refused unless the gateway was started with OPENCLAW_EDITOR_ALLOW_DESTRUCTIVE=1 and the call passes confirm: true after the user approved the change; dryRun: true previews any call without sending it.",
+      description: "Execute a tool in the connected Unreal Editor. Available tools: level.getCurrent, level.list, level.open, level.save, actor.find, actor.getAll, actor.create, actor.delete, actor.getData, actor.setProperty, transform.get*/set*, component.get, component.add, component.remove, editor.play, editor.stop, editor.pause, editor.resume, editor.getState, debug.hierarchy, debug.screenshot, debug.log, input.simulate*, asset.list, asset.import, console.execute, console.getLogs, blueprint.list, blueprint.open. Read-only built-in tools (get*/list/find/read/debug.hierarchy/debug.screenshot) run directly. Project-changing tools \u2014 and every project-registered custom tool, whatever its name reads like \u2014 are refused unless the gateway was started with OPENCLAW_EDITOR_ALLOW_DESTRUCTIVE=1 and the call passes confirm: true after the user approved the change; dryRun: true previews any call without sending it.",
       parameters: {
         type: "object",
         properties: {
           tool: { type: "string", description: "The Unreal tool to execute (e.g., 'debug.hierarchy', 'actor.find')" },
           parameters: { type: "object", description: "Parameters for the tool (varies by tool)" },
-          sessionId: { type: "string", description: "Optional: specific Unreal session ID" },
+          sessionId: { type: "string", description: "Which connected Editor to drive. Required when more than one is connected." },
           confirm: {
             type: "boolean",
-            description: "Required for project-changing tools (actor.create/actor.delete, level.save, level.open, transform.set*, console.execute, asset.import, input.*, editor.play). Set it only after the user has approved that specific change. Read-only tools ignore it."
+            description: "Required for project-changing tools (actor.create/actor.delete/actor.setProperty, level.open/save, transform.set*, component.add/remove, asset.import, console.execute, input.simulate*, editor.play) and for every unrecognised or custom tool name. Set it only after the user has approved that specific change. Read-only tools ignore it."
           },
           dryRun: {
             type: "boolean",
@@ -336,6 +651,7 @@ var plugin = {
             tool,
             parameters: parameters || {},
             risk: gate.risk,
+            custom: gate.custom,
             projectChangingTools: gate.tools,
             requiresConfirmation: gate.risk === "project-changing",
             destructiveOperationsEnabled: destructiveOperationsEnabled(),
@@ -354,37 +670,24 @@ var plugin = {
               allowed: false,
               risk: gate.risk,
               reason: gate.reason,
+              custom: gate.custom,
               tools: gate.tools
             }
           });
         }
-        let session;
-        if (sessionId) {
-          session = sessions.get(sessionId);
-        } else {
-          const firstSession = sessions.values().next();
-          session = firstSession.done ? void 0 : firstSession.value;
+        const resolved = bridge.resolveSession(sessionId);
+        if (!resolved.session) {
+          return jsonResult({ success: false, error: resolved.error });
         }
-        if (!session) {
-          return jsonResult({
-            success: false,
-            error: "No Unreal session connected. Make sure Unreal Editor is running with OpenClaw plugin enabled (Window > OpenClaw)."
-          });
-        }
-        const requestId = generateId();
-        session.pendingCommands.push({
-          toolCallId: requestId,
-          tool,
-          arguments: parameters || {},
-          createdAt: Date.now()
-        });
-        logger.info(`[Unreal] Queued command: ${tool} (request: ${requestId})`);
+        const session = resolved.session;
+        const command = bridge.queueCommand(session, tool, parameters);
+        logger.info(`[Unreal] Queued command: ${tool} (request: ${command.toolCallId})`);
         const timeout = 6e4;
         const startTime = Date.now();
         while (Date.now() - startTime < timeout) {
-          if (session.results.has(requestId)) {
-            const result = session.results.get(requestId);
-            session.results.delete(requestId);
+          if (session.results.has(command.toolCallId)) {
+            const result = session.results.get(command.toolCallId);
+            session.results.delete(command.toolCallId);
             return jsonResult({
               success: true,
               result
@@ -392,6 +695,7 @@ var plugin = {
           }
           await new Promise((resolve) => setTimeout(resolve, 100));
         }
+        bridge.forgetCommand(session, command.toolCallId);
         return jsonResult({
           success: false,
           error: "Timeout waiting for Unreal response. Make sure the OpenClaw plugin is enabled in Unreal Editor (Window > OpenClaw)."
@@ -409,13 +713,7 @@ var plugin = {
         required: []
       },
       execute: async (_toolCallId, _args) => {
-        const activeSessions = Array.from(sessions.values()).map((s) => ({
-          sessionId: s.sessionId,
-          project: s.projectName,
-          version: s.engineVersion,
-          platform: s.platform,
-          tools: s.toolCount
-        }));
+        const activeSessions = bridge.listSessions();
         const payload = {
           success: true,
           sessions: activeSessions,
@@ -433,21 +731,25 @@ var plugin = {
         unrealCmd.command("status").description("Show Unreal connection status").action(() => {
           console.log("\n\u{1F3AE} Unreal Plugin Status\n");
           console.log(
+            legacyUnauthenticatedEnabled() ? "  Bridge auth: LEGACY UNAUTHENTICATED (any local process can drive the Editor)\n" : `  Bridge auth: token (${bridge.tokenFile ?? "token file unavailable"})
+`
+          );
+          console.log(
             destructiveOperationsEnabled() ? "  Project-changing tools: ENABLED (confirm: true still required per call)\n" : "  Project-changing tools: BLOCKED (start the gateway with OPENCLAW_EDITOR_ALLOW_DESTRUCTIVE=1 to enable)\n"
           );
-          if (sessions.size === 0) {
+          if (bridge.sessions.size === 0) {
             console.log("  No Unreal sessions connected.\n");
             console.log("  To connect Unreal:");
-            console.log("  1. Copy OpenClaw plugin to Plugins/ folder");
-            console.log("  2. Enable in Edit > Plugins > OpenClaw");
+            console.log("  1. Copy the OpenClaw plugin to the project's Plugins/ folder");
+            console.log("  2. Enable it in Edit > Plugins > OpenClaw");
             console.log("  3. Open Window > OpenClaw to connect\n");
             return;
           }
-          for (const [id, session] of sessions) {
+          for (const [id, session] of bridge.sessions) {
             const age = Math.round((Date.now() - session.registeredAt) / 1e3);
             const lastSeen = Math.round((Date.now() - session.lastHeartbeat) / 1e3);
             console.log(`  \u2705 ${session.projectName}`);
-            console.log(`     Engine: UE ${session.engineVersion}`);
+            console.log(`     Engine: UE ${session.unrealVersion}`);
             console.log(`     Platform: ${session.platform}`);
             console.log(`     Session: ${id}`);
             console.log(`     Connected: ${age}s ago`);
@@ -459,14 +761,26 @@ var plugin = {
       },
       { commands: ["unreal"] }
     );
-    logger.info("[Unreal] Plugin loaded - HTTP endpoints at /unreal/*");
+    logger.info("[Unreal] Plugin loaded - authenticated HTTP endpoints at /unreal/*");
   }
 };
 var extension_default = plugin;
 export {
+  ALWAYS_PROJECT_CHANGING,
+  BRIDGE_TOKEN_FILENAME,
+  BRIDGE_TOKEN_HEADER,
+  BUILTIN_TOOLS,
+  READ_ONLY_CUSTOM_TOOLS,
+  SESSION_TOKEN_HEADER,
   classifyTool,
+  createBridge,
   extension_default as default,
   destructiveOperationsEnabled,
   evaluateDestructiveGate,
-  projectChangingTools
+  isCustomTool,
+  isLoopbackAddress,
+  legacyUnauthenticatedEnabled,
+  projectChangingTools,
+  readOnlyCustomTools,
+  tokensMatch
 };
