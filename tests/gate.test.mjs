@@ -7,12 +7,23 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+// register() below creates the bridge, which writes its per-launch token into
+// the OpenClaw config dir. Keep that out of the developer's real ~/.openclaw.
+process.env.OPENCLAW_CONFIG_DIR = mkdtempSync(join(tmpdir(), "openclaw-unreal-test-"));
 
 import {
+  ALWAYS_PROJECT_CHANGING,
+  BUILTIN_TOOLS,
   classifyTool,
   destructiveOperationsEnabled,
   evaluateDestructiveGate,
+  isCustomTool,
   projectChangingTools,
+  readOnlyCustomTools,
 } from "../extension/index.ts";
 import plugin from "../extension/index.ts";
 
@@ -92,6 +103,16 @@ test("every catalogued tool is classified, and only read-only ones pass ungated"
   assert.equal(CATALOG.filter((t) => READ_ONLY.has(t)).length, READ_ONLY.size);
 });
 
+test("the built-in catalogue the gate ships matches the documented tool list", () => {
+  // batch.execute is a wrapper, not a tool the Editor implements.
+  const documented = new Set([...CATALOG, "batch.execute"].map((t) => t.toLowerCase()));
+  const missing = [...documented].filter((tool) => !BUILTIN_TOOLS.has(tool));
+  const extra = [...BUILTIN_TOOLS].filter((tool) => !documented.has(tool));
+  assert.deepEqual(missing, [], "tools documented but unknown to the gate");
+  assert.deepEqual(extra, [], "tools the gate treats as built-in but nobody documents");
+  for (const tool of CATALOG) assert.equal(isCustomTool(tool), false, tool);
+});
+
 test("read-only calls are unaffected by the gate", () => {
   for (const tool of CATALOG.filter((t) => READ_ONLY.has(t))) {
     const decision = evaluateDestructiveGate({ tool, env: OFF });
@@ -169,8 +190,62 @@ test("the gate fails closed on unknown, unnamed and malformed calls", () => {
   assert.equal(classifyTool("batch.execute", {}), "project-changing");
   assert.equal(classifyTool("batch.execute", { commands: [] }), "project-changing");
   assert.equal(classifyTool("batch.execute", { commands: ["oops"] }), "project-changing");
-  // A custom read-only tool still passes: the allowlist is on the verb.
-  assert.equal(classifyTool("mygame.getScore"), "read-only");
+  // A name outside the catalogue is a custom tool or a typo. Either way its
+  // verb proves nothing, so it stays gated.
+  assert.equal(classifyTool("mygame.getScore"), "project-changing");
+});
+
+// ---------------------------------------------------------------------------
+// Custom (project-registered) and unrecognised tools
+
+test("unrecognised tools are project-changing whatever their verb reads like", () => {
+  for (const tool of [
+    "mygame.getScore",
+    "mygame.listEnemies",
+    "actor.findd",
+    "get_state",
+    "inspect_thing",
+  ]) {
+    assert.equal(isCustomTool(tool), true, tool);
+    assert.equal(classifyTool(tool, undefined, 0, OFF), "project-changing", tool);
+    const decision = evaluateDestructiveGate({ tool, env: OFF });
+    assert.equal(decision.allowed, false, tool);
+    assert.equal(decision.custom, true, tool);
+  }
+});
+
+test("a custom tool passes only when it is declared read-only", () => {
+  const env = { OPENCLAW_UNREAL_READONLY_CUSTOM_TOOLS: "mygame.getScore" };
+  assert.deepEqual([...readOnlyCustomTools(env)], ["mygame.getscore"]);
+  assert.equal(classifyTool("mygame.getScore", undefined, 0, env), "read-only");
+  assert.equal(classifyTool("mygame.listEnemies", undefined, 0, env), "project-changing");
+});
+
+test("code execution and tool management can never be declared read-only", () => {
+  const env = {
+    OPENCLAW_UNREAL_READONLY_CUSTOM_TOOLS:
+      "console.execute, execute_code, manage_tools, execute_custom_tool, actor.delete",
+    OPENCLAW_EDITOR_ALLOW_DESTRUCTIVE: "1",
+  };
+  assert.deepEqual([...readOnlyCustomTools(env)], []);
+  for (const tool of [
+    "console.execute",
+    "execute_code",
+    "manage_tools",
+    "execute_custom_tool",
+    "actor.delete",
+  ]) {
+    assert.equal(classifyTool(tool, undefined, 0, env), "project-changing", tool);
+  }
+  for (const tool of ["console.execute", "execute_code", "manage_tools", "execute_custom_tool"]) {
+    assert.equal(ALWAYS_PROJECT_CHANGING.has(tool), true, tool);
+  }
+});
+
+test("a batch cannot smuggle an unrecognised tool past the gate", () => {
+  const batch = { commands: [{ tool: "debug.hierarchy" }, { tool: "mygame.getScore" }] };
+  assert.equal(classifyTool("batch.execute", batch, 0, OFF), "project-changing");
+  assert.deepEqual(projectChangingTools("batch.execute", batch, 0, OFF), ["mygame.getScore"]);
 });
 
 test("the operator opt-in is read from either environment variable", () => {
