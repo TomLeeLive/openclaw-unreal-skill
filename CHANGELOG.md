@@ -5,6 +5,67 @@ All notable changes to OpenClaw Unreal Skill will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-09-09
+
+### Security
+
+- **The local bridge is authenticated.** `/unreal/*` used to accept any local
+  caller. Now the gateway generates a per-launch token when it loads the
+  extension, writes it to `~/.openclaw/unreal-bridge.token` with mode `0600`
+  (`$OPENCLAW_CONFIG_DIR`/`$OPENCLAW_HOME` override the directory, and
+  `OPENCLAW_BRIDGE_TOKEN` overrides the file) and requires it as
+  `X-OpenClaw-Bridge-Token` on `POST /unreal/register` — 401 otherwise.
+  `register` answers with a per-session token that `poll`, `heartbeat` and
+  `result` must carry as `X-OpenClaw-Session`, bound to that session id. Tokens
+  are never logged; only the token file's path is.
+- **Tool results carry the nonce of their own request.** Every queued command is
+  stamped with a nonce that is handed to the Editor on `poll`. A result is
+  accepted only for a tool call that is in flight for that session and only with
+  that call's nonce; anything else is dropped with 409 and never reaches the
+  model. This closes the spoofed-tool-result path: a third local process can no
+  longer answer in the Editor's place, and a consumed result cannot be replayed.
+- **Loopback only, and no browser.** Requests whose peer is not on 127.0.0.0/8 or
+  ::1 are refused with 403, as is any request carrying an `Origin` or `Referer`
+  header. The wildcard `Access-Control-Allow-Origin: *` header is gone.
+- **Unrecognised tool names are project-changing.** A name outside the documented
+  catalogue is a custom tool or a typo; its verb proves nothing either way, so it
+  now needs the operator opt-in and `confirm: true`. Exempt a tool you have read
+  with `OPENCLAW_UNREAL_READONLY_CUSTOM_TOOLS="exact.name"` on the gateway
+  process; `console.execute`, `execute_code`, `execute_custom_tool`,
+  `manage_tools` and any name containing a destructive verb can never be
+  exempted.
+- **Sessions are isolated.** Each connected Editor has its own session token,
+  command queue and in-flight table; one session cannot poll another's queue or
+  answer another's tool call. Session ids are random instead of
+  timestamp-derived, and session tokens are never reported by `unreal_sessions`
+  or `GET /unreal/status`.
+
+### Added
+
+- `tests/bridge.test.mjs` — handshake rejection/acceptance, nonce mismatch and
+  replay rejection, cross-session rejection, loopback and browser-origin refusal,
+  legacy-mode behaviour. Runs without an Unreal Editor.
+- `openclaw unreal status` and `GET /unreal/status` report the bridge auth state
+  (`token` or `legacy-unauthenticated`) and the token file path.
+- `dryRun` output now includes `custom: true|false`.
+
+### Changed
+
+- `unreal_execute` no longer picks "the first connected session" when several
+  Editors are attached: it asks for an explicit `sessionId`.
+- `GET /unreal/status` requires the bridge token.
+- Timed-out tool calls are removed from the in-flight table.
+- README/README_KO: the license section no longer claims MIT alongside
+  Apache-2.0, and the plugin link points at the real repository.
+
+### Migration
+
+Update the Unreal Editor plugin to **openclaw-unreal-plugin 1.4.0**, which reads
+the token file and echoes the nonce. An older plugin cannot register. If you must
+run one for now, set `OPENCLAW_UNREAL_ALLOW_LEGACY_UNAUTHENTICATED=1` on the
+gateway process — it restores the old unauthenticated behaviour, logs a warning
+while it does, and is not a supported end state.
+
 ## [1.1.0] - 2026-09-08
 
 ### Added

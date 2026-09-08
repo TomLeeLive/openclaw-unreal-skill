@@ -17,8 +17,20 @@ OpenClaw AI 어시스턴트를 통해 Unreal Editor를 제어합니다.
 `actor.delete`, `actor.setProperty`, `transform.set*`, `component.add`/`remove`,
 `level.open`, `level.save`, `asset.import`, `console.execute`, `input.simulate*`,
 `editor.play`/`stop`/`pause`/`resume`, `blueprint.open` — 그리고 이들을 담은 배치
-호출입니다. 게이트웨이 익스텐션이 기본적으로 거부합니다. 알지 못하는 이름은 동사가
-명백히 조회형이 아닌 한 프로젝트 변경으로 간주합니다. 즉 모르면 막습니다.
+호출입니다. 게이트웨이 익스텐션이 기본적으로 거부합니다.
+
+**모르는 이름도 막습니다 (1.2.0):** 위 목록에 없는 이름은 커스텀 도구이거나 오타이고,
+어느 쪽이든 동사만 보고는 무엇을 하는지 알 수 없습니다. 그래서 프로젝트 변경으로
+분류합니다. 1.2.0 이전에는 `get`·`list`·`find`로 시작하기만 하면 게이트를 그냥
+통과했습니다. 구현을 직접 읽어 본 도구를 예외로 두려면:
+
+```bash
+# 정확한 이름만, 콤마로 구분, 게이트웨이 프로세스에
+OPENCLAW_UNREAL_READONLY_CUSTOM_TOOLS="mygame.getScore" openclaw gateway restart
+```
+
+`console.execute`, `execute_code`, `execute_custom_tool`, `manage_tools`, 그리고
+파괴적 동사가 들어간 이름은 예외로 지정할 수 없습니다.
 
 **허용하는 방법** — 두 단계가 모두 필요합니다:
 
@@ -52,12 +64,51 @@ unreal_execute: level.save, dryRun: true
 출력하고, `GET /unreal/status`도 `destructiveOperations: "enabled" | "blocked"`로
 같은 값을 보고합니다.
 
+**브리지 인증 (1.2.0):** 이 익스텐션이 서비스하는 `/unreal/*` 엔드포인트는 에디터
+플러그인이 붙는 쪽입니다. 이제 실행마다 새로 만드는 비밀값을 요구하고, 루프백에서
+들어온 요청만 받습니다.
+
+1. 게이트웨이가 이 익스텐션을 로드할 때 32바이트 토큰을 만들어
+   `~/.openclaw/unreal-bridge.token` 에 `0600` 권한으로 씁니다
+   (`$OPENCLAW_CONFIG_DIR`·`$OPENCLAW_HOME` 로 디렉터리를 바꿀 수 있습니다).
+   토큰은 로그에 남지 않고, 경로만 남습니다.
+2. Unreal 플러그인이 그 파일(또는 `OPENCLAW_BRIDGE_TOKEN`, 또는 `openclaw.json`의
+   `"secret"`)을 읽어 `POST /unreal/register` 에 `X-OpenClaw-Bridge-Token` 헤더로
+   보냅니다. 없으면 **401**, 세션도 만들어지지 않습니다.
+3. `register` 응답에 세션 토큰이 들어옵니다. `poll`·`heartbeat`·`result` 는 그것을
+   `X-OpenClaw-Session` 으로 실어야 하고, 요청의 `sessionId` 와 짝이 맞아야 합니다.
+   아니면 **401**.
+4. 큐에 넣는 모든 명령에는 nonce 가 붙습니다. `POST /unreal/result` 는 그 세션에서
+   실제로 진행 중인 호출에 대해, 그 호출의 nonce 와 함께 왔을 때만 받습니다. 나머지는
+   **409** 로 버리고 모델에 전달하지 않습니다. 이것이 제3의 로컬 프로세스가 에디터
+   대신 대답하는 구멍(위조된 도구 결과)을 막습니다.
+5. 루프백이 아닌 상대의 요청은 **403**, `Origin`·`Referer` 헤더가 붙은 요청도
+   **403** 입니다. CORS 헤더는 보내지 않습니다(1.2.0 이전에는
+   `Access-Control-Allow-Origin: *` 를 보냈습니다).
+
+레거시 동작은 기본으로 꺼져 있습니다. `OPENCLAW_UNREAL_ALLOW_LEGACY_UNAUTHENTICATED=1`
+(또는 `OPENCLAW_EDITOR_ALLOW_LEGACY_UNAUTHENTICATED=1`) 을 주면 1.2.0 이전의 인증 없는
+브리지로 돌아가고, 그 사실을 경고 로그로 남깁니다. 켜져 있는 동안
+`openclaw unreal status` 와 `GET /unreal/status` 가 `auth: "legacy-unauthenticated"`
+로 보고합니다. 가능하면 플러그인을 업데이트하세요.
+
+**토큰이 지켜주는 범위:** 파일 권한이 `0600` 이라 같은 기기의 다른 사용자는 읽을 수
+없습니다. **나와 같은 계정으로 돌아가는 프로세스는 읽을 수 있고**, 이것은 SSH 키나
+게이트웨이 설정 파일과 같은 경계입니다.
+
+**세션 격리 (1.2.0):** 접속한 에디터마다 세션 ID·세션 토큰·명령 큐·진행 중 목록을
+따로 가집니다. 한 세션이 다른 세션의 큐를 폴링하거나 다른 세션의 호출에 답할 수
+없습니다. 에디터가 둘 이상 붙어 있으면 `unreal_execute` 는 짐작하지 않고 명시적인
+`sessionId` 를 요구합니다. 세션 토큰은 `unreal_sessions` 나 `GET /unreal/status` 에
+절대 나오지 않습니다.
+
 **게이트의 적용 범위:** 이 게이트는 스킬에 함께 들어 있는 게이트웨이 익스텐션
 (`extension/index.ts`)에 있습니다. 따라서 OpenClaw 게이트웨이를 거치는 모든 호출
-(텔레그램, 디스코드 등)에 적용됩니다. Unreal Editor 플러그인이 직접 여는 HTTP
-서버(포트 27184, 아래 Mode B)는 플러그인 저장소에서 따로 설치하는 것이라 이
-패키지의 게이트가 적용되지 않습니다. 해당 포트는 로컬에만 두고, 자체 제어 수단은
-플러그인 저장소를 확인하세요.
+(텔레그램, 디스코드 등)에 적용됩니다. Unreal Editor 플러그인이 직접 여는 MCP Direct
+서버(포트 27184, 아래 Mode B)는 플러그인 저장소에서 따로 설치하는 것입니다. 플러그인
+1.4.0 부터는 그쪽도 실행마다 만드는 자체 토큰(`~/.openclaw/unreal-mcp-bridge.token`,
+0600)을 요구하지만, 이 확인 게이트의 적용 대상은 아닙니다. 그 토큰을 가진 MCP
+클라이언트는 에디터와 직접 이야기합니다.
 
 영문 `SKILL.md`의 Safety and permissions 와 동일한 기준입니다. 두 문서가 어긋나면
 영문 `SKILL.md`가 우선합니다.

@@ -1,7 +1,7 @@
 ---
 name: unreal-plugin
-version: 1.1.0
-description: Control Unreal Engine Editor via OpenClaw Unreal Plugin. Use for Unreal development tasks including level/actor management, transforms, PIE control, debugging, input simulation, and console commands. Can create/delete actors, save levels, run console commands, simulate input, and capture viewport screenshots and logs. Project-changing and destructive operations are refused at runtime unless the operator starts the gateway with OPENCLAW_EDITOR_ALLOW_DESTRUCTIVE=1 and the call passes confirm: true; read-only inspection needs neither, and dryRun: true previews any call without sending it. Use only on explicit Unreal Editor requests, in trusted local projects.
+version: 1.2.0
+description: Control Unreal Engine Editor via OpenClaw Unreal Plugin. Use for Unreal development tasks including level/actor management, transforms, PIE control, debugging, input simulation, and console commands. Can create/delete actors, save levels, run console commands, simulate input, and capture viewport screenshots and logs. Project-changing and destructive operations — and any tool name outside the documented catalogue — are refused at runtime unless the operator starts the gateway with OPENCLAW_EDITOR_ALLOW_DESTRUCTIVE=1 and the call passes confirm: true; read-only inspection needs neither, and dryRun: true previews any call without sending it. The local Editor bridge is authenticated with a per-launch token and serves 127.0.0.1 only. Use only on explicit Unreal Editor requests, in trusted local projects.
 homepage: https://github.com/TomLeeLive/openclaw-unreal-skill
 author: Tom Jaejoon Lee
 disableModelInvocation: true
@@ -27,9 +27,20 @@ behaviour is unchanged.
 `actor.delete`, `actor.setProperty`, `transform.set*`, `component.add`/`remove`,
 `level.open`, `level.save`, `asset.import`, `console.execute`, `input.simulate*`,
 `editor.play`/`stop`/`pause`/`resume`, `blueprint.open` — and any batch that
-carries one of them. The gateway extension refuses these by default. A tool name
-it does not recognise counts as project-changing unless its verb is clearly
-read-only: the gate fails closed, never open.
+carries one of them. The gateway extension refuses these by default.
+
+**Unrecognised names are gated too (1.2.0):** a tool name outside the catalogue
+above is a custom tool or a typo, and its verb proves nothing either way, so it
+is classified project-changing. Before 1.2.0 such a name passed ungated whenever
+it started with `get`/`list`/`find`. To exempt one you have read:
+
+```bash
+# exact names, comma separated, on the gateway process
+OPENCLAW_UNREAL_READONLY_CUSTOM_TOOLS="mygame.getScore" openclaw gateway restart
+```
+
+`console.execute`, `execute_code`, `execute_custom_tool`, `manage_tools` and any
+name containing a destructive verb can never be declared read-only.
 
 **How to enable them** — both steps are required:
 
@@ -64,12 +75,53 @@ unreal_execute: level.save, dryRun: true
 project-changing tools are enabled, and `GET /unreal/status` reports the same as
 `destructiveOperations: "enabled" | "blocked"`.
 
+**Bridge authentication (1.2.0):** the `/unreal/*` endpoints this extension serves
+are the Editor plugin's half of the bridge. They now require a per-launch secret,
+and they answer loopback peers only.
+
+1. When the gateway loads this extension it generates a 32-byte token and writes
+   it to `~/.openclaw/unreal-bridge.token` with mode `0600`
+   (`$OPENCLAW_CONFIG_DIR`/`$OPENCLAW_HOME` override the directory). The token is
+   never logged — only its path is.
+2. The Unreal plugin reads that file (or `OPENCLAW_BRIDGE_TOKEN`, or `"secret"`
+   in its `openclaw.json`) and sends it as `X-OpenClaw-Bridge-Token` on
+   `POST /unreal/register`. Without it: **401**, and no session exists.
+3. `register` answers with a per-session token. `poll`, `heartbeat` and `result`
+   must carry it as `X-OpenClaw-Session`, and it must belong to the `sessionId`
+   in the request. Otherwise: **401**.
+4. Every queued command carries a nonce. `POST /unreal/result` is accepted only
+   for a tool call that is actually in flight for that session and only with that
+   call's nonce; anything else is dropped with **409** and never reaches the
+   model. That is what stops a third local process from answering in the Editor's
+   place — the "spoofed tool results" hole.
+5. Requests from a non-loopback peer are refused with **403**, as is any request
+   carrying an `Origin` or `Referer` header. No CORS headers are sent (before
+   1.2.0 the bridge replied `Access-Control-Allow-Origin: *`).
+
+Legacy behaviour is off by default. `OPENCLAW_UNREAL_ALLOW_LEGACY_UNAUTHENTICATED=1`
+(or `OPENCLAW_EDITOR_ALLOW_LEGACY_UNAUTHENTICATED=1`) restores the pre-1.2.0
+unauthenticated bridge for an old plugin and logs a warning saying so; `openclaw
+unreal status` and `GET /unreal/status` report `auth: "legacy-unauthenticated"`
+while it is on. Update the plugin instead.
+
+**What the token does and does not buy:** the file is `0600`, so another user on
+the machine cannot read it. A process running **as you** can, and that is the
+same boundary that protects your SSH keys and the gateway's own config.
+
+**Session isolation (1.2.0):** each connected Editor gets its own session id,
+session token, command queue and in-flight table. One session cannot poll
+another's queue or answer another's tool call. When more than one Editor is
+connected, `unreal_execute` refuses to guess and asks for an explicit `sessionId`.
+Session tokens are never reported by `unreal_sessions` or `GET /unreal/status`.
+
 **Scope of the gate:** it lives in the gateway extension that ships with this
 skill (`extension/index.ts`), so it covers every call routed through the OpenClaw
 gateway — Telegram, Discord and the other channels. The Unreal Editor plugin's
-embedded HTTP server (port 27184, Mode B below) is a separate install from the
-plugin repository and is not gated by this package: keep that port on the local
-machine and review the plugin repository for its own controls.
+embedded MCP Direct server (port 27184, Mode B below) is a separate install from
+the plugin repository; from plugin 1.4.0 it requires its own per-launch token
+(`~/.openclaw/unreal-mcp-bridge.token`, mode 0600) instead of the optional token
+it had in 1.3.1, but it is **not** covered by this confirmation gate: an MCP
+client that holds that token talks to the Editor directly.
 
 ## Connection Modes
 
@@ -173,11 +225,13 @@ rm -rf YourProject/Plugins/OpenClaw/Binaries YourProject/Plugins/OpenClaw/Interm
 
 This skill drives a live Unreal Editor. Full disclosure of capabilities and current limitations:
 
-- **Local HTTP server hardening (plugin v1.3.1+)**: the embedded server (port 27184) rejects browser-originated requests (any `Origin` header → 403) and supports optional shared-secret auth — set `OPENCLAW_BRIDGE_TOKEN` for both the Unreal Editor process and the MCP client to require `X-OpenClaw-Token` on every request. Without the token set, keep the port on trusted machines only — any local process can send editor commands.
+- **The gateway bridge is authenticated (v1.2.0+)**: `/unreal/*` needs a per-launch token from `~/.openclaw/unreal-bridge.token` (mode 0600) to register, a per-session token on every later request, and the issued nonce on every result — a third local process can no longer open a session or forge a result. Non-loopback peers and browser-originated requests get 403. A process running as your user can read the token file; that is the boundary.
+- **Local HTTP server hardening (plugin v1.4.0+)**: the embedded MCP Direct server (port 27184) requires a per-launch token by default — the plugin writes it to `~/.openclaw/unreal-mcp-bridge.token` with mode 0600 and the bundled MCP bridge reads it from there (`OPENCLAW_BRIDGE_TOKEN` overrides). It also rejects browser-originated requests (`Origin`/`Referer` → 403) and non-loopback peers where the engine reports them. In plugin 1.3.1 that token was optional, so an unconfigured install accepted any local process; that is fixed. `OPENCLAW_UNREAL_ALLOW_LEGACY_UNAUTHENTICATED=1` restores the old behaviour with a loud warning.
+- **Unrecognised and custom tool names are gated (v1.2.0+)**: a name outside the documented catalogue is classified project-changing whatever its verb reads like, and `console.execute`/`execute_code`/`execute_custom_tool`/`manage_tools` can never be exempted.
 - **Destructive operations are gated at runtime (v1.1.0+)**: deleting actors, saving levels, importing assets, running console commands (`console.execute`) and simulating keyboard/mouse input are refused by the gateway extension unless it was started with `OPENCLAW_EDITOR_ALLOW_DESTRUCTIVE=1` **and** the call carries `confirm: true`. Confirm the change with the user before setting it — see [Safety and permissions](#safety-and-permissions). None of these should run implicitly from a vague request.
 - **Data visibility**: `debug.screenshot` and `console.getLogs` can capture whatever is on screen or in project logs — including credentials, tokens, or source paths if present. Review before sharing captures outside the machine.
 - **Trigger scope**: routine-sounding requests ("clean up the level", "save everything", "just run it") map to state-changing Editor operations — confirm once before the first state-changing call in a session.
-- **Safety defaults**: `disableModelInvocation: true` is set — the model cannot auto-invoke this skill; it runs only on explicit user request. Project-changing tools default to refused, and `dryRun: true` previews any call without sending it. Keep the project under source control before automation sessions. The Korean `SKILL_KO.md` states the same recommendation; if the two ever disagree, this file governs.
+- **Safety defaults**: `disableModelInvocation: true` is set — the model cannot auto-invoke this skill; it runs only on explicit user request. Project-changing tools default to refused, unrecognised names count as project-changing, the bridge requires a token, and `dryRun: true` previews any call without sending it. Keep the project under source control before automation sessions. The Korean `SKILL_KO.md` states the same recommendation; if the two ever disagree, this file governs.
 
 ## License
 

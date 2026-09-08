@@ -1,6 +1,6 @@
 # 🦞 OpenClaw Unreal Skill
 
-OpenClaw skill for Unreal Engine integration. Works with the [OpenClaw Unreal Plugin](https://github.com/openclaw/openclaw-unreal-plugin).
+OpenClaw skill for Unreal Engine integration. Works with the [OpenClaw Unreal Plugin](https://github.com/TomLeeLive/openclaw-unreal-plugin).
 
 ## ⚠️ Disclaimer
 
@@ -24,12 +24,14 @@ cp -r openclaw-unreal-skill ~/.openclaw/workspace/skills/unreal-plugin
 ```
 openclaw-unreal-skill/
 ├── extension/
-│   ├── index.ts       # Tool definitions, handlers, safety gate
+│   ├── index.ts       # Tools, safety gate, authenticated bridge
 │   ├── dist/index.js  # Compiled bundle
 │   ├── openclaw.plugin.json
 │   └── package.json   # Extension metadata
 ├── tests/
-│   └── gate.test.mjs  # Safety-gate tests (no Unreal needed)
+│   ├── gate.test.mjs    # Safety-gate tests (no Unreal needed)
+│   ├── bridge.test.mjs  # Bridge auth, result nonce, session isolation
+│   └── dist.test.mjs    # The shipped bundle matches the source
 ├── SKILL.md           # Skill documentation
 ├── README.md          # This file
 └── LICENSE.md         # Apache-2.0
@@ -53,9 +55,60 @@ OPENCLAW_EDITOR_ALLOW_DESTRUCTIVE=1 openclaw gateway restart
 unreal_execute: actor.delete {name: "Cube_01"}, confirm: true
 ```
 
+Unrecognised names are gated too (1.2.0). A tool name outside the documented
+catalogue is a custom tool or a typo, and its verb proves nothing either way, so
+`mygame.getScore` is gated exactly like `actor.delete`. To exempt one you have
+read:
+
+```bash
+OPENCLAW_UNREAL_READONLY_CUSTOM_TOOLS="mygame.getScore" openclaw gateway restart
+```
+
+`console.execute`, `execute_code`, `execute_custom_tool` and `manage_tools` can
+never be exempted.
+
 `dryRun: true` previews any call without sending it. `openclaw unreal status`
-shows whether project changes are currently enabled. Full details in
-[SKILL.md → Safety and permissions](SKILL.md#safety-and-permissions).
+shows the bridge auth state and whether project changes are enabled. Full details
+in [SKILL.md → Safety and permissions](SKILL.md#safety-and-permissions).
+
+## Bridge authentication
+
+The `/unreal/*` endpoints are the Editor plugin's half of the bridge. Since 1.2.0
+they are authenticated and loopback-only.
+
+```
+gateway starts
+  └─ writes ~/.openclaw/unreal-bridge.token  (32 random bytes, mode 0600)
+
+Unreal plugin                                 gateway extension
+  POST /unreal/register
+    X-OpenClaw-Bridge-Token: <file contents>  ──▶ 401 if missing/wrong
+                                              ◀── { sessionId, sessionToken }
+
+  GET  /unreal/poll?sessionId=…
+    X-OpenClaw-Session: <sessionToken>        ──▶ 401 if missing/wrong
+                                              ◀── { toolCallId, tool, arguments, nonce }
+
+  POST /unreal/result
+    X-OpenClaw-Session: <sessionToken>
+    { sessionId, toolCallId, nonce, result }  ──▶ 409 unless the nonce matches
+                                                   a call in flight for THIS session
+```
+
+- `$OPENCLAW_CONFIG_DIR` or `$OPENCLAW_HOME` override the token directory.
+- `OPENCLAW_BRIDGE_TOKEN` overrides the file on both sides; the plugin also
+  accepts `"secret"` in its `openclaw.json`.
+- Non-loopback peers get 403; so does any request with an `Origin` or `Referer`
+  header. No CORS headers are sent.
+- Tokens are never logged — only the token file's path is.
+- `OPENCLAW_UNREAL_ALLOW_LEGACY_UNAUTHENTICATED=1` restores the pre-1.2.0
+  unauthenticated bridge for an old plugin, with a loud warning and
+  `auth: "legacy-unauthenticated"` in `GET /unreal/status`. Update the plugin
+  instead.
+
+The Editor plugin's own MCP Direct server (port 27184) has a separate per-launch
+token in `~/.openclaw/unreal-mcp-bridge.token`; see the
+[plugin repository](https://github.com/TomLeeLive/openclaw-unreal-plugin).
 
 ## Development
 
@@ -91,9 +144,5 @@ See [SKILL.md](SKILL.md) for complete tool documentation.
 
 ## License
 
-MIT License
-
-## License
-
-This project has been licensed under [Apache-2.0](LICENSE) since its initial release.
+This project has been licensed under [Apache-2.0](LICENSE.md) since its initial release.
 Copyright 2026 Tom Lee (TomLeeLive)
