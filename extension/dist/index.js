@@ -1,4 +1,5 @@
-const sessions = /* @__PURE__ */ new Map();
+// extension/index.ts
+var sessions = /* @__PURE__ */ new Map();
 function generateId() {
   return `unreal_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
 }
@@ -10,6 +11,110 @@ function cleanupStaleSessions() {
       sessions.delete(id);
     }
   }
+}
+var ENGINE_LABEL = "Unreal";
+var ALLOW_DESTRUCTIVE_ENV_VARS = [
+  "OPENCLAW_EDITOR_ALLOW_DESTRUCTIVE",
+  "OPENCLAW_UNREAL_ALLOW_DESTRUCTIVE"
+];
+var READ_ONLY_VERB = /^(get|list|find|search|read|inspect|describe|query|exists|has|count|status|state|info|tree|hierarchy|screenshot|capture)/i;
+var NON_MUTATING_TOOLS = /* @__PURE__ */ new Set([
+  "debug.log"
+  // writes one line to the Editor output log
+]);
+var HIGH_RISK_NAME = /(execute|eval|delete|destroy|remove|install|uninstall|build|import|deploy|publish|reset|\brun\b)/i;
+var BATCH_TOOLS = /* @__PURE__ */ new Set(["batch.execute"]);
+var MAX_BATCH_DEPTH = 4;
+function currentEnv() {
+  return globalThis?.process?.env ?? {};
+}
+function isTruthyFlag(value) {
+  if (value === true) return true;
+  if (typeof value === "string") return /^(1|true|yes|on)$/i.test(value.trim());
+  return false;
+}
+function batchCommands(parameters) {
+  const commands = parameters?.commands ?? parameters?.calls;
+  return Array.isArray(commands) ? commands : null;
+}
+function classifyTool(tool, parameters, depth = 0) {
+  const name = typeof tool === "string" ? tool.trim() : "";
+  if (!name) return "project-changing";
+  const key = name.toLowerCase();
+  if (BATCH_TOOLS.has(key)) {
+    if (depth >= MAX_BATCH_DEPTH) return "project-changing";
+    const commands = batchCommands(parameters);
+    if (!commands || commands.length === 0) return "project-changing";
+    for (const command of commands) {
+      if (!command || typeof command !== "object") return "project-changing";
+      const sub = classifyTool(
+        command.tool,
+        command.params ?? command.parameters,
+        depth + 1
+      );
+      if (sub === "project-changing") return "project-changing";
+    }
+    return "read-only";
+  }
+  if (NON_MUTATING_TOOLS.has(key)) return "read-only";
+  if (HIGH_RISK_NAME.test(key)) return "project-changing";
+  const verb = key.includes(".") ? key.slice(key.lastIndexOf(".") + 1) : key;
+  return READ_ONLY_VERB.test(verb) ? "read-only" : "project-changing";
+}
+function projectChangingTools(tool, parameters, depth = 0) {
+  const name = typeof tool === "string" && tool.trim() ? tool.trim() : "(unnamed tool)";
+  const key = name.toLowerCase();
+  if (BATCH_TOOLS.has(key) && depth < MAX_BATCH_DEPTH) {
+    const commands = batchCommands(parameters);
+    if (!commands || commands.length === 0) return [name];
+    const found = [];
+    for (const command of commands) {
+      if (!command || typeof command !== "object") {
+        found.push(`${name} (malformed command)`);
+        continue;
+      }
+      found.push(
+        ...projectChangingTools(
+          command.tool,
+          command.params ?? command.parameters,
+          depth + 1
+        )
+      );
+    }
+    return found;
+  }
+  return classifyTool(name, parameters, depth) === "project-changing" ? [name] : [];
+}
+function destructiveOperationsEnabled(env = currentEnv()) {
+  return ALLOW_DESTRUCTIVE_ENV_VARS.some((name) => isTruthyFlag(env[name]));
+}
+function evaluateDestructiveGate(input) {
+  const env = input.env ?? currentEnv();
+  const risk = classifyTool(input.tool, input.parameters);
+  if (risk === "read-only") {
+    return { allowed: true, risk, tools: [], reason: "read-only" };
+  }
+  const tools = projectChangingTools(input.tool, input.parameters);
+  const listed = tools.length > 0 ? tools.join(", ") : "this call";
+  if (!destructiveOperationsEnabled(env)) {
+    return {
+      allowed: false,
+      risk,
+      tools,
+      reason: "operator-opt-in-missing",
+      message: `Refused: ${listed} would change this ${ENGINE_LABEL} project, and this gateway was not started with project-changing operations enabled. Ask the user to confirm the change, restart the gateway with ${ALLOW_DESTRUCTIVE_ENV_VARS[0]}=1 (or ${ALLOW_DESTRUCTIVE_ENV_VARS[1]}=1), then repeat the call with confirm: true. Read-only tools are unaffected; pass dryRun: true to preview a call without sending it.`
+    };
+  }
+  if (!isTruthyFlag(input.confirm)) {
+    return {
+      allowed: false,
+      risk,
+      tools,
+      reason: "confirmation-missing",
+      message: `Refused: ${listed} would change this ${ENGINE_LABEL} project. Confirm the change with the user, then repeat this call with confirm: true. Pass dryRun: true to preview it first.`
+    };
+  }
+  return { allowed: true, risk, tools, reason: "confirmed" };
 }
 async function readJsonBody(req, maxBytes = 1024 * 1024) {
   const chunks = [];
@@ -150,6 +255,7 @@ async function handleUnrealHttpRequest(req, res) {
         }));
         sendJson(res, 200, {
           enabled: true,
+          destructiveOperations: destructiveOperationsEnabled() ? "enabled" : "blocked",
           sessions: activeSessions,
           sessionCount: activeSessions.length
         });
@@ -165,7 +271,7 @@ async function handleUnrealHttpRequest(req, res) {
     return true;
   }
 }
-const plugin = {
+var plugin = {
   id: "unreal",
   name: "Unreal Plugin",
   description: "Connect Unreal Engine 5.x Editor to OpenClaw AI assistant",
@@ -185,13 +291,21 @@ const plugin = {
     }
     api.registerTool({
       name: "unreal_execute",
-      description: "Execute a tool in the connected Unreal Editor. Available tools: level.getCurrent, level.list, level.open, level.save, actor.find, actor.getAll, actor.create, actor.delete, actor.getData, actor.setProperty, transform.getPosition, transform.setPosition, transform.getRotation, transform.setRotation, transform.getScale, transform.setScale, component.get, component.add, component.remove, editor.play, editor.stop, editor.pause, editor.resume, editor.getState, debug.hierarchy, debug.screenshot, debug.log, input.simulateKey, input.simulateMouse, input.simulateAxis, asset.list, asset.import, console.execute, console.getLogs, blueprint.list, blueprint.open, and more.",
+      description: "Execute a tool in the connected Unreal Editor. Available tools: level.getCurrent, level.list, level.open, level.save, actor.find, actor.getAll, actor.create, actor.delete, actor.getData, actor.setProperty, transform.getPosition, transform.setPosition, transform.getRotation, transform.setRotation, transform.getScale, transform.setScale, component.get, component.add, component.remove, editor.play, editor.stop, editor.pause, editor.resume, editor.getState, debug.hierarchy, debug.screenshot, debug.log, input.simulateKey, input.simulateMouse, input.simulateAxis, asset.list, asset.import, console.execute, console.getLogs, blueprint.list, blueprint.open, and more. Read-only tools (get*/list/find/debug.hierarchy/debug.screenshot) run directly. Project-changing tools are refused unless the gateway was started with OPENCLAW_EDITOR_ALLOW_DESTRUCTIVE=1 and the call passes confirm: true after the user approved the change; dryRun: true previews any call without sending it.",
       parameters: {
         type: "object",
         properties: {
           tool: { type: "string", description: "The Unreal tool to execute (e.g., 'debug.hierarchy', 'actor.find')" },
           parameters: { type: "object", description: "Parameters for the tool (varies by tool)" },
-          sessionId: { type: "string", description: "Optional: specific Unreal session ID" }
+          sessionId: { type: "string", description: "Optional: specific Unreal session ID" },
+          confirm: {
+            type: "boolean",
+            description: "Required for project-changing tools (actor.create/actor.delete, level.save, level.open, transform.set*, console.execute, asset.import, input.*, editor.play). Set it only after the user has approved that specific change. Read-only tools ignore it."
+          },
+          dryRun: {
+            type: "boolean",
+            description: "Preview only: report how the call is classified and what would be sent to the Editor, without sending it."
+          }
         },
         required: ["tool"]
       },
@@ -207,6 +321,41 @@ const plugin = {
           return jsonResult({
             success: false,
             error: "Missing 'tool' parameter. Specify which Unreal tool to execute (e.g., 'debug.hierarchy', 'actor.find')."
+          });
+        }
+        const gate = evaluateDestructiveGate({
+          tool,
+          parameters,
+          confirm: args?.confirm
+        });
+        if (isTruthyFlag(args?.dryRun)) {
+          return jsonResult({
+            success: true,
+            dryRun: true,
+            executed: false,
+            tool,
+            parameters: parameters || {},
+            risk: gate.risk,
+            projectChangingTools: gate.tools,
+            requiresConfirmation: gate.risk === "project-changing",
+            destructiveOperationsEnabled: destructiveOperationsEnabled(),
+            wouldRun: gate.allowed,
+            gate: { reason: gate.reason, message: gate.message }
+          });
+        }
+        if (!gate.allowed) {
+          logger.info(
+            `[Unreal] Refused ${gate.risk} call: ${gate.tools.join(", ") || tool} (${gate.reason})`
+          );
+          return jsonResult({
+            success: false,
+            error: gate.message,
+            gate: {
+              allowed: false,
+              risk: gate.risk,
+              reason: gate.reason,
+              tools: gate.tools
+            }
           });
         }
         let session;
@@ -283,6 +432,9 @@ const plugin = {
         const unrealCmd = program.command("unreal").description("Unreal Plugin commands");
         unrealCmd.command("status").description("Show Unreal connection status").action(() => {
           console.log("\n\u{1F3AE} Unreal Plugin Status\n");
+          console.log(
+            destructiveOperationsEnabled() ? "  Project-changing tools: ENABLED (confirm: true still required per call)\n" : "  Project-changing tools: BLOCKED (start the gateway with OPENCLAW_EDITOR_ALLOW_DESTRUCTIVE=1 to enable)\n"
+          );
           if (sessions.size === 0) {
             console.log("  No Unreal sessions connected.\n");
             console.log("  To connect Unreal:");
@@ -312,5 +464,9 @@ const plugin = {
 };
 var extension_default = plugin;
 export {
-  extension_default as default
+  classifyTool,
+  extension_default as default,
+  destructiveOperationsEnabled,
+  evaluateDestructiveGate,
+  projectChangingTools
 };
