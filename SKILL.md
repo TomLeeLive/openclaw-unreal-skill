@@ -1,7 +1,7 @@
 ---
 name: unreal-plugin
-version: 1.0.2
-description: Control Unreal Engine Editor via OpenClaw Unreal Plugin. Use for Unreal development tasks including level/actor management, transforms, PIE control, debugging, input simulation, and console commands. Can create/delete actors, save levels, run console commands, simulate input, and capture viewport screenshots and logs — destructive operations should be confirmed with the user. Use only on explicit Unreal Editor requests, in trusted local projects.
+version: 1.1.0
+description: Control Unreal Engine Editor via OpenClaw Unreal Plugin. Use for Unreal development tasks including level/actor management, transforms, PIE control, debugging, input simulation, and console commands. Can create/delete actors, save levels, run console commands, simulate input, and capture viewport screenshots and logs. Project-changing and destructive operations are refused at runtime unless the operator starts the gateway with OPENCLAW_EDITOR_ALLOW_DESTRUCTIVE=1 and the call passes confirm: true; read-only inspection needs neither, and dryRun: true previews any call without sending it. Use only on explicit Unreal Editor requests, in trusted local projects.
 homepage: https://github.com/TomLeeLive/openclaw-unreal-skill
 author: Tom Jaejoon Lee
 disableModelInvocation: true
@@ -10,6 +10,59 @@ disableModelInvocation: true
 # OpenClaw Unreal Plugin
 
 MCP skill for controlling Unreal Engine Editor via OpenClaw.
+
+## Safety and permissions
+
+**What this skill can change:** anything the Unreal Editor can — actors and their
+components and transforms, the open level, imported assets, PIE (Play In Editor),
+and whatever a console command reaches (`console.execute`).
+
+**What runs without asking:** read-only tools only — `level.getCurrent`,
+`level.list`, `actor.find`, `actor.getAll`, `actor.getData`, `transform.get*`,
+`component.get`, `editor.getState`, `asset.list`, `blueprint.list`,
+`debug.hierarchy`, `debug.screenshot`, `console.getLogs`, `debug.log`. Their
+behaviour is unchanged.
+
+**What is gated at runtime:** every project-changing tool — `actor.create`,
+`actor.delete`, `actor.setProperty`, `transform.set*`, `component.add`/`remove`,
+`level.open`, `level.save`, `asset.import`, `console.execute`, `input.simulate*`,
+`editor.play`/`stop`/`pause`/`resume`, `blueprint.open` — and any batch that
+carries one of them. The gateway extension refuses these by default. A tool name
+it does not recognise counts as project-changing unless its verb is clearly
+read-only: the gate fails closed, never open.
+
+**How to enable them** — both steps are required:
+
+1. The operator starts the gateway with the opt-in environment variable. It is
+   read from the gateway process, so the model cannot set it:
+
+   ```bash
+   OPENCLAW_EDITOR_ALLOW_DESTRUCTIVE=1 openclaw gateway restart
+   # or, scoped to this skill only:
+   OPENCLAW_UNREAL_ALLOW_DESTRUCTIVE=1 openclaw gateway restart
+   ```
+
+2. The caller passes `confirm: true` on each project-changing call, after the
+   user has approved that specific change:
+
+   ```
+   unreal_execute: actor.delete {name: "Cube_01"}, confirm: true
+   ```
+
+Missing either one is a refusal with an explanation of what was blocked and how
+to allow it. Nothing reaches the Editor in the meantime.
+
+**Preview first:** `dryRun: true` reports how a call is classified and what would
+be sent, and sends nothing:
+
+```
+unreal_execute: level.save, dryRun: true
+→ {risk: "project-changing", requiresConfirmation: true, wouldRun: false, executed: false}
+```
+
+**Check the current state:** `openclaw unreal status` prints whether
+project-changing tools are enabled, and `GET /unreal/status` reports the same as
+`destructiveOperations: "enabled" | "blocked"`.
 
 ## Connection Modes
 
@@ -114,10 +167,10 @@ rm -rf YourProject/Plugins/OpenClaw/Binaries YourProject/Plugins/OpenClaw/Interm
 This skill drives a live Unreal Editor. Full disclosure of capabilities and current limitations:
 
 - **Local HTTP server hardening (plugin v1.3.1+)**: the embedded server (port 27184) rejects browser-originated requests (any `Origin` header → 403) and supports optional shared-secret auth — set `OPENCLAW_BRIDGE_TOKEN` for both the Unreal Editor process and the MCP client to require `X-OpenClaw-Token` on every request. Without the token set, keep the port on trusted machines only — any local process can send editor commands.
-- **Destructive operations** — confirm with the user before: deleting actors, saving levels, importing assets, running console commands (`console.execute`), and simulating keyboard/mouse input. None of these should run implicitly from a vague request.
+- **Destructive operations are gated at runtime (v1.1.0+)**: deleting actors, saving levels, importing assets, running console commands (`console.execute`) and simulating keyboard/mouse input are refused by the gateway extension unless it was started with `OPENCLAW_EDITOR_ALLOW_DESTRUCTIVE=1` **and** the call carries `confirm: true`. Confirm the change with the user before setting it — see [Safety and permissions](#safety-and-permissions). None of these should run implicitly from a vague request.
 - **Data visibility**: `debug.screenshot` and `console.getLogs` can capture whatever is on screen or in project logs — including credentials, tokens, or source paths if present. Review before sharing captures outside the machine.
 - **Trigger scope**: routine-sounding requests ("clean up the level", "save everything", "just run it") map to state-changing Editor operations — confirm once before the first state-changing call in a session.
-- **Safety defaults**: `disableModelInvocation: true` is set — the model cannot auto-invoke this skill; it runs only on explicit user request. Keep the project under source control before automation sessions. The Korean `SKILL_KO.md` states the same recommendation; if the two ever disagree, this file governs.
+- **Safety defaults**: `disableModelInvocation: true` is set — the model cannot auto-invoke this skill; it runs only on explicit user request. Project-changing tools default to refused, and `dryRun: true` previews any call without sending it. Keep the project under source control before automation sessions. The Korean `SKILL_KO.md` states the same recommendation; if the two ever disagree, this file governs.
 
 ## License
 
