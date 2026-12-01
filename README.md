@@ -14,10 +14,53 @@ See [LICENSE](LICENSE.md) for full terms.
 
 ## Installation
 
+There are three parts. All three are needed for the gateway mode.
+
 ```bash
-# Clone or copy to OpenClaw workspace
+git clone https://github.com/TomLeeLive/openclaw-unreal-skill
+
+# 1. The skill (documentation the agent reads)
 cp -r openclaw-unreal-skill ~/.openclaw/workspace/skills/unreal-plugin
+
+# 2. The gateway extension (registers unreal_execute / unreal_sessions and
+#    serves the /unreal/* bridge). Add --force to replace an earlier install.
+openclaw plugins install ./openclaw-unreal-skill/extension
+openclaw plugins enable unreal
+
+# 3. Restart the OpenClaw gateway, then check that the extension loaded
+openclaw plugins list --enabled
 ```
+
+Then install the Editor plugin into your Unreal project from the
+[plugin repository](https://github.com/TomLeeLive/openclaw-unreal-plugin).
+The Editor plugin and this extension are separate installs; one does not bring
+the other.
+
+## Troubleshooting
+
+**`plugin must declare contracts.tools before registering agent tools`** —
+the installed extension is older than 1.2.1. Its manifest does not list the two
+tools, and current OpenClaw releases refuse to register undeclared tools.
+Install the extension from this repository (step 2 above) and restart the
+gateway.
+
+**`Registration failed with code: 404`** in the Unreal log — the gateway is
+running but the extension is not loaded, so `/unreal/register` does not exist.
+Run `openclaw plugins list --enabled`; if `unreal` is missing, repeat step 2.
+
+**`No bridge token found`** in the Unreal log — the Editor could not read the
+token file the gateway wrote. Both sides look in the same place:
+`$OPENCLAW_CONFIG_DIR`, else `$OPENCLAW_HOME`, else `.openclaw` in the home
+directory of the user the process runs as. When the gateway and Unreal run as
+different OS users (common on Windows with a packaged gateway app), those are
+two different folders. Find `unreal-bridge.token` on the gateway side (the
+gateway logs its path at startup), set `OPENCLAW_CONFIG_DIR` to that folder for
+the Unreal process, and restart Unreal. The Unreal user needs read access to the
+file.
+
+**`Plugin path not found` on `openclaw plugins install`** — reported from a
+Windows Downloads folder; copying the `extension` folder to another location
+worked. The cause has not been identified.
 
 ## Structure
 
@@ -31,7 +74,8 @@ openclaw-unreal-skill/
 ├── tests/
 │   ├── gate.test.mjs    # Safety-gate tests (no Unreal needed)
 │   ├── bridge.test.mjs  # Bridge auth, result nonce, session isolation
-│   └── dist.test.mjs    # The shipped bundle matches the source
+│   ├── dist.test.mjs    # The shipped bundle matches the source
+│   └── manifest.test.mjs  # Manifest declares every registered tool
 ├── SKILL.md           # Skill documentation
 ├── README.md          # This file
 └── LICENSE.md         # Apache-2.0

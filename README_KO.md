@@ -5,9 +5,49 @@ Unreal Engine 통합을 위한 OpenClaw 스킬. [OpenClaw Unreal Plugin](https:/
 ## 설치
 
 ```bash
-# OpenClaw workspace에 복제 또는 복사
+git clone https://github.com/TomLeeLive/openclaw-unreal-skill
+
+# 1. 스킬 (에이전트가 읽는 문서)
 cp -r openclaw-unreal-skill ~/.openclaw/workspace/skills/unreal-plugin
+
+# 2. 게이트웨이 익스텐션 (unreal_execute / unreal_sessions 도구를 등록하고
+#    /unreal/* 브리지를 서비스). 이전 설치를 덮어쓰려면 --force 를 붙입니다.
+openclaw plugins install ./openclaw-unreal-skill/extension
+openclaw plugins enable unreal
+
+# 3. OpenClaw 게이트웨이를 재시작한 뒤 익스텐션이 로드됐는지 확인
+openclaw plugins list --enabled
 ```
+
+게이트웨이 모드에는 위 세 단계가 모두 필요합니다. 그다음
+[플러그인 저장소](https://github.com/TomLeeLive/openclaw-unreal-plugin)의 에디터
+플러그인을 Unreal 프로젝트에 설치합니다. 에디터 플러그인과 이 익스텐션은 따로
+설치하며, 하나를 설치해도 다른 하나가 딸려 오지 않습니다.
+
+## 문제 해결
+
+**`plugin must declare contracts.tools before registering agent tools`** —
+설치된 익스텐션이 1.2.1 이전 버전입니다. 매니페스트에 두 도구가 선언돼 있지
+않고, 최신 OpenClaw 는 선언되지 않은 도구의 등록을 거부합니다. 이 저장소의
+익스텐션을 설치(위 2단계)하고 게이트웨이를 재시작하세요.
+
+**Unreal 로그의 `Registration failed with code: 404`** — 게이트웨이는 떠
+있지만 익스텐션이 로드되지 않아 `/unreal/register` 가 없는 상태입니다.
+`openclaw plugins list --enabled` 에 `unreal` 이 없으면 2단계를 다시 하세요.
+
+**Unreal 로그의 `No bridge token found`** — 게이트웨이가 쓴 토큰 파일을
+에디터가 읽지 못했습니다. 양쪽 모두 같은 순서로 찾습니다:
+`$OPENCLAW_CONFIG_DIR`, 없으면 `$OPENCLAW_HOME`, 없으면 프로세스를 실행한
+사용자의 홈 디렉터리 아래 `.openclaw`. 게이트웨이와 Unreal 이 서로 다른 OS
+사용자로 실행되면(패키지 게이트웨이 앱을 쓰는 Windows 에서 흔함) 두 폴더가
+달라집니다. 게이트웨이 쪽 `unreal-bridge.token` 위치를 찾아(게이트웨이가 시작할
+때 경로를 로그에 남깁니다) Unreal 프로세스에 `OPENCLAW_CONFIG_DIR` 를 그 폴더로
+지정하고 Unreal 을 재시작하세요. Unreal 사용자에게 그 파일의 읽기 권한이 있어야
+합니다.
+
+**`openclaw plugins install` 의 `Plugin path not found`** — Windows 의
+Downloads 폴더에서 보고됐고, `extension` 폴더를 다른 위치로 복사하니
+설치됐습니다. 원인은 아직 확인하지 못했습니다.
 
 ## 구조
 
@@ -21,7 +61,8 @@ openclaw-unreal-skill/
 ├── tests/
 │   ├── gate.test.mjs    # 안전 게이트 테스트 (Unreal 불필요)
 │   ├── bridge.test.mjs  # 브리지 인증·결과 nonce·세션 격리
-│   └── dist.test.mjs    # 배포 번들과 소스 일치 확인
+│   ├── dist.test.mjs    # 배포 번들과 소스 일치 확인
+│   └── manifest.test.mjs  # 매니페스트가 등록 도구를 모두 선언하는지 확인
 ├── SKILL.md           # 스킬 문서 (영문)
 ├── SKILL_KO.md        # 스킬 문서 (한국어)
 ├── README.md          # 영문 README

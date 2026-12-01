@@ -5,6 +5,29 @@ All notable changes to OpenClaw Unreal Skill will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.1] - 2026-12-01
+
+### Fixed
+
+- **The manifest declares its tools.** `extension/openclaw.plugin.json` now has
+  `contracts.tools: ["unreal_execute", "unreal_sessions"]`. Current OpenClaw
+  releases refuse to register a tool the manifest does not declare
+  (`plugin must declare contracts.tools before registering agent tools`), so
+  the extension failed to load and the Editor's registration got a 404. (#1)
+
+### Added
+
+- `tests/manifest.test.mjs` fails when a tool registered in
+  `extension/index.ts` or the shipped bundle is missing from the manifest, or
+  the manifest lists one that is not registered.
+
+### Documentation
+
+- README: how to install the gateway extension, and a Troubleshooting section
+  for the `contracts.tools` error, the 404 on registration, and
+  `No bridge token found` when the gateway and Unreal run as different OS
+  users (`OPENCLAW_CONFIG_DIR`). (#1)
+
 ## [1.2.0] - 2026-09-09
 
 ### Security

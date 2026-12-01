@@ -2,6 +2,12 @@
   "id": "unreal",
   "name": "Unreal Plugin",
   "description": "Connect Unreal Engine 5.x Editor to OpenClaw AI assistant",
+  "contracts": {
+    "tools": [
+      "unreal_execute",
+      "unreal_sessions"
+    ]
+  },
   "configSchema": {
     "type": "object",
     "additionalProperties": false,
